@@ -14,6 +14,7 @@ internal interface IProxyJournalStore
     ProxyJournal? Load();
     void Create(ProxyJournal journal);
     void Delete();
+    void SetAside();
     string UserSid { get; }
 }
 
@@ -61,6 +62,7 @@ internal sealed class ProxyRecovery(string directory, string userSid) : IProxyJo
         finally { File.Delete(temporary); }
     }
     public void Delete() => File.Delete(JournalPath);
+    public void SetAside() => AtomicFile.SetAside(JournalPath);
     private void Validate(ProxyJournal journal)
     {
         if (journal.Version != 1 || journal.Id == Guid.Empty || journal.UserSid != UserSid || journal.CreatedUtc == default || journal.Stage != "prepared" || journal.Original is null || journal.Applied is null || journal.Original == journal.Applied)
