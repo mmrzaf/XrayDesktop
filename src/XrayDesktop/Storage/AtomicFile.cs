@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace XrayDesktop.Storage;
 
 internal static class AtomicFile
@@ -20,6 +22,14 @@ internal static class AtomicFile
         {
             if (File.Exists(temporary)) File.Delete(temporary);
         }
+    }
+
+    // Renames a file that cannot be used, so a new one can take its place and the
+    // old one can still be examined.
+    internal static void SetAside(string path)
+    {
+        var stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        File.Move(path, Path.Combine(Path.GetDirectoryName(path)!, $"{Path.GetFileNameWithoutExtension(path)}.unreadable-{stamp}{Path.GetExtension(path)}"));
     }
 
     internal static byte[] ReadBounded(string path, int maximum)
