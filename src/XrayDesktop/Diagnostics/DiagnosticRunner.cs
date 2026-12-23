@@ -19,6 +19,7 @@ internal sealed record DiagnosticContext(byte[]? Config, string? WorkingDirector
 
 internal sealed class DiagnosticRunner(string baseDirectory, string dataDirectory)
 {
+    private const string NotConnected = "Not connected. Connect first, then run this test.";
     private readonly XrayProcess core = new(baseDirectory);
 
     internal async Task<IReadOnlyList<DiagnosticResult>> RunAsync(DiagnosticContext context, ProbeOptions options, DiagnosticScope scope, IProgress<DiagnosticResult>? progress, CancellationToken token)
@@ -113,6 +114,7 @@ internal sealed class DiagnosticRunner(string baseDirectory, string dataDirector
             {
                 if (!options.PublicIp) return Skip(ResultCode.NotRequested, "IP lookup not requested.");
                 if (selected is null) return Skip(ResultCode.Unavailable, "No unambiguous proxy endpoint.");
+                if (context.Pid is null) return Skip(ResultCode.NotApplicable, NotConnected);
                 if (!context.IsOwned(selected)) return Fail(ResultCode.NotOwned, "Listener not owned by live core.");
                 proxiedIp = await NetworkProbes.PublicIpAsync(options.IpService, selected, ct).ConfigureAwait(false);
                 if (!context.IsOwned(selected)) { proxiedIp = null; return Fail(ResultCode.NotOwned, "Listener ownership lost during request."); }
@@ -125,6 +127,7 @@ internal sealed class DiagnosticRunner(string baseDirectory, string dataDirector
         async Task<(Outcome, ResultCode, string)> Https(Inbound? endpoint, bool proxied, CancellationToken ct)
         {
             if (proxied && endpoint is null) return Skip(ResultCode.Unavailable, "No unambiguous anonymous proxy endpoint.");
+            if (proxied && context.Pid is null) return Skip(ResultCode.NotApplicable, NotConnected);
             if (endpoint is not null && !context.IsOwned(endpoint)) return Fail(ResultCode.NotOwned, "Listener not owned by live core.");
             var status = await NetworkProbes.HttpsAsync(options.Https, endpoint, ct).ConfigureAwait(false);
             if (endpoint is not null && !context.IsOwned(endpoint)) return Fail(ResultCode.NotOwned, "Listener ownership lost during request.");
@@ -153,7 +156,7 @@ internal sealed class DiagnosticRunner(string baseDirectory, string dataDirector
 
     internal static Inbound? Choose(DiagnosticContext context, string protocol)
     {
-        if (context.Selected is { } selected && selected.Protocol == protocol) return selected.Manual || !selected.Authenticated ? selected : null;
+        if (context.Selected is { } selected && selected.Protocol == protocol) return selected.Authenticated ? null : selected;
         var candidates = context.Endpoints.Where(e => e.Protocol == protocol && !e.Authenticated).Take(2).ToArray();
         return candidates.Length == 1 ? candidates[0] : null;
     }
@@ -161,9 +164,7 @@ internal sealed class DiagnosticRunner(string baseDirectory, string dataDirector
     private static (Outcome, ResultCode, string) Inspect(byte[]? bytes)
     {
         if (bytes is null) return Skip(ResultCode.Missing, "No configuration.");
-        ReadOnlyMemory<byte> content = bytes;
-        if (bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) content = content[3..];
-        using var document = JsonDocument.Parse(content, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        using var document = ConfigJson.Parse(bytes);
         if (document.RootElement.ValueKind != JsonValueKind.Object) return Fail(ResultCode.Invalid, "Root must be an object.");
         var inspection = ConfigInspector.Inspect(bytes);
         return inspection.Warnings.Count == 0 ? Pass("JSON inspection passed; not native validation.") : Warn(ResultCode.Invalid, $"{inspection.Warnings.Count} advisory warning(s); native validation is authoritative.");
@@ -171,10 +172,12 @@ internal sealed class DiagnosticRunner(string baseDirectory, string dataDirector
 
     private static (Outcome, ResultCode, string) Listener(DiagnosticContext context)
     {
-        if (context.Selected is not { } endpoint) return Skip(ResultCode.NotApplicable, "No selected listener.");
-        if (context.Pid is not null) return context.IsOwned(endpoint) ? Pass("Selected TCP listener owned by live core.") : Fail(ResultCode.NotOwned, "Selected listener not owned by live core.");
-        var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
-        return listeners.Any(l => l.Port == endpoint.Port) ? Warn(ResultCode.Occupied, "Port in use on a local address; inspect before binding.") : Pass("No TCP listener found on this port; not a binding guarantee.");
+        if (context.Pid is not null)
+            return context.Selected is { } active && context.IsOwned(active) ? Pass("Selected TCP listener owned by live core.") : Fail(ResultCode.NotOwned, "Selected listener not owned by live core.");
+        if (context.Endpoints.Count == 0) return Skip(ResultCode.NotApplicable, "No local listener in this configuration; one is added when you connect.");
+        var listening = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Select(l => l.Port).ToHashSet();
+        var busy = context.Endpoints.Select(e => e.Port).Where(listening.Contains).ToArray();
+        return busy.Length == 0 ? Pass("The local ports are free.") : Warn(ResultCode.Occupied, $"Used by another program: port {string.Join(", ", busy)}. A free port is chosen when you connect.");
     }
 
     private static (Outcome, ResultCode, string) Proxy(ProxyStatus status)

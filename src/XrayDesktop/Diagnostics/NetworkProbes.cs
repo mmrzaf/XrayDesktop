@@ -30,8 +30,10 @@ internal sealed record ProbeOptions(Uri Https, Uri IpService, TimeSpan NetworkTi
     }
 }
 
-// The platform handler must never substitute the system/environment proxy or
-// bypass a loopback destination. No credentials, redirects or TLS overrides.
+// Callers own the deadline: a connect timeout here would end a request early and
+// look like a cancellation. The platform handler must never substitute the
+// system/environment proxy or bypass a loopback destination. No credentials,
+// redirects or TLS overrides.
 internal sealed class ExplicitProxy(Uri address) : IWebProxy
 {
     public ICredentials? Credentials { get; set; }
@@ -43,17 +45,14 @@ internal static class NetworkProbes
 {
     internal static SocketsHttpHandler CreateHandler(Inbound? endpoint)
     {
-        if (endpoint is not null && (endpoint.Protocol is not ("http" or "socks") ||
-            (!endpoint.Manual && endpoint.Authenticated) ||
-            (!endpoint.Address.Equals(IPAddress.Loopback) && !endpoint.Address.Equals(IPAddress.IPv6Loopback)) || endpoint.Port is < 1 or > 65535))
+        if (endpoint is not null && (endpoint.Protocol is not ("http" or "socks") || !endpoint.IsAnonymousLoopback))
             throw new ArgumentException("An anonymous HTTP/SOCKS5 loopback endpoint is required.");
         return new SocketsHttpHandler
         {
             UseProxy = endpoint is not null,
             Proxy = endpoint is null ? null : new ExplicitProxy(new UriBuilder(endpoint.Protocol == "socks" ? "socks5" : "http", endpoint.Address.ToString(), endpoint.Port).Uri),
             AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.None,
-            ConnectTimeout = TimeSpan.FromSeconds(10), MaxResponseHeadersLength = 32,
-            MaxResponseDrainSize = 0, DefaultProxyCredentials = null
+            MaxResponseHeadersLength = 32, MaxResponseDrainSize = 0, DefaultProxyCredentials = null
         };
     }
 
