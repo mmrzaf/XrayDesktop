@@ -1,58 +1,25 @@
-using System.Text;
+using System.Security;
 using XrayDesktop.App;
-using XrayDesktop.Config;
 using XrayDesktop.Diagnostics;
-using XrayDesktop.Storage;
+using XrayDesktop.Windows;
 
 namespace XrayDesktop.UI;
 
+// Notification area, saved preferences, window placement and closing.
 internal sealed partial class MainForm
 {
-    private readonly DesktopPreferenceStore desktopStore = new(DataDirectory);
-    private DesktopPreferences desktopPreferences = DesktopPreferences.Defaults;
-    private bool desktopUnreadable;
-    private readonly CheckBox minimizeToTray = new() { Text = "Hide to the notification area when minimized", AutoSize = true };
-    private readonly CheckBox rememberWindow = new() { Text = "Remember window location and size", AutoSize = true, Checked = true };
-    private readonly CheckBox autoScroll = new() { Text = "Auto-scroll logs", AutoSize = true, Checked = true };
-    private readonly Label desktopNotice = new() { AutoSize = true, Text = "Preferences are stored next to the app. Nothing is logged to disk." };
     private readonly NotifyIcon tray = new() { Icon = StatusIcons.Off, Text = Bootstrap.ProductName };
     private readonly ContextMenuStrip trayMenu = new();
     private readonly ToolStripMenuItem trayShow = new("Open Xray Desktop"), trayToggle = new("Connect"), trayExit = new("Exit");
     private FormWindowState lastVisibleState = FormWindowState.Normal;
-    private bool initialized;
-    private bool desktopDisposed;
-
-    private static void AddScrollablePage(TabPage tab, Control[] controls)
-    {
-        var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(8) };
-        var table = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = controls.Length };
-        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < controls.Length; i++)
-        {
-            table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            table.Controls.Add(controls[i], 0, i);
-        }
-        viewport.Controls.Add(table); tab.Controls.Add(viewport);
-        void FitLabels()
-        {
-            var width = Math.Max(120, viewport.ClientSize.Width - viewport.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth - 12);
-            foreach (var label in controls.SelectMany(Flatten).OfType<Label>()) label.MaximumSize = new Size(width, 0);
-        }
-        static IEnumerable<Control> Flatten(Control control)
-        {
-            yield return control;
-            foreach (Control child in control.Controls)
-                foreach (var descendant in Flatten(child)) yield return descendant;
-        }
-        viewport.SizeChanged += (_, _) => FitLabels();
-        FitLabels();
-    }
+    private bool trayHinted;
 
     private void ConfigureTray()
     {
         trayMenu.Items.AddRange([trayShow, trayToggle, new ToolStripSeparator(), trayExit]);
         tray.ContextMenuStrip = trayMenu;
         tray.DoubleClick += (_, _) => ShowWindow();
+        tray.BalloonTipClicked += (_, _) => ShowWindow();
         trayShow.Click += (_, _) => ShowWindow();
         trayToggle.Click += async (_, _) =>
         {
@@ -62,28 +29,17 @@ internal sealed partial class MainForm
         };
         trayExit.Click += (_, _) => { if (closing) return; exitRequested = true; ShowWindow(); Close(); };
     }
-    private void UpdateTray(ConnectionState state, bool idle)
-    {
-        trayToggle.Text = connection.Active || session.HasChild ? "Disconnect" : "Connect";
-        trayToggle.Enabled = idle && (connection.Active || session.HasChild || Selected is not null);
-        trayExit.Enabled = !closing;
-        var icon = state switch { ConnectionState.Connected => StatusIcons.On, ConnectionState.Disconnected => StatusIcons.Off, _ => StatusIcons.Busy };
-        if (!ReferenceEquals(tray.Icon, icon)) tray.Icon = icon;
-        var tooltip = state switch
-        {
-            ConnectionState.Connected => $"{Bootstrap.ProductName} — connected",
-            ConnectionState.Unstable => $"{Bootstrap.ProductName} — connection problem",
-            ConnectionState.Connecting => $"{Bootstrap.ProductName} — connecting…",
-            _ => $"{Bootstrap.ProductName} — not connected"
-        };
-        if (tray.Text != tooltip) tray.Text = tooltip;
-    }
     internal void ShowWindow()
     {
         if (WindowState == FormWindowState.Minimized) WindowState = lastVisibleState;
         if (!Visible) Show();
         Activate();
     }
+    private void Notify(string title, string text, ToolTipIcon icon)
+    {
+        if (tray.Visible && (!Visible || WindowState == FormWindowState.Minimized)) tray.ShowBalloonTip(5000, title, text, icon);
+    }
+
     private WindowPlacement CapturePlacement()
     {
         var state = WindowState == FormWindowState.Minimized ? lastVisibleState : WindowState;
@@ -96,58 +52,126 @@ internal sealed partial class MainForm
         var bounds = placement.Fit(Screen.AllScreens.Select(screen => screen.WorkingArea).ToArray(), primary, MinimumSize);
         MinimumSize = new Size(Math.Min(MinimumSize.Width, bounds.Width), Math.Min(MinimumSize.Height, bounds.Height));
         StartPosition = FormStartPosition.Manual; Bounds = bounds;
-        if (placement.Maximized) WindowState = FormWindowState.Maximized;
+        if (!placement.Maximized) return;
+        if (WindowState == FormWindowState.Minimized) lastVisibleState = FormWindowState.Maximized;
+        else WindowState = FormWindowState.Maximized;
     }
-    private void ApplyDesktopPreferences()
+
+    // ---- Preferences: saved the moment they change ---------------------------------------
+
+    private void ApplyPreferences()
     {
-        minimizeToTray.Checked = desktopPreferences.MinimizeToTray;
-        rememberWindow.Checked = desktopPreferences.RememberWindow;
-        autoScroll.Checked = desktopPreferences.AutoScrollLogs;
-    }
-    private async Task SaveDesktopAsync(CancellationToken token)
-    {
-        if (desktopUnreadable && MessageBox.Show(this, "Replace the unreadable window preferences?", "Preferences", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        var value = new DesktopPreferences(1, minimizeToTray.Checked, rememberWindow.Checked, autoScroll.Checked, rememberWindow.Checked ? CapturePlacement() : null);
-        await Task.Run(() => desktopStore.Save(value), token);
-        desktopPreferences = value; desktopUnreadable = false;
-        desktopNotice.Text = "Preferences saved.";
-    }
-    private async Task ResetDesktopAsync(CancellationToken token)
-    {
-        if (MessageBox.Show(this, "Reset window and diagnostic preferences to defaults? Profiles and proxy recovery data are not touched.", "Reset preferences", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        await Task.Run(() => desktopStore.Save(DesktopPreferences.Defaults), token);
-        desktopPreferences = DesktopPreferences.Defaults; desktopUnreadable = false; ApplyDesktopPreferences();
-        await Task.Run(() => probePreferences.Save(ProbePreferences.Defaults), token);
-        probePreferencesUnreadable = false; diagnostics.ApplyPreferences(ProbePreferences.Defaults);
-        desktopNotice.Text = "Preferences reset.";
-    }
-    private async Task SavePlacementOnExitAsync()
-    {
-        if (!initialized || desktopUnreadable || !desktopPreferences.RememberWindow) return;
+        updating = true;
         try
         {
-            var value = desktopPreferences with { Placement = CapturePlacement() };
-            await Task.Run(() => desktopStore.Save(value));
+            connectOnOpen.Checked = desktopPreferences.ConnectOnOpen;
+            minimizeToTray.Checked = desktopPreferences.MinimizeToTray;
+            rememberWindow.Checked = desktopPreferences.RememberWindow;
+            autoScroll.Checked = desktopPreferences.AutoScrollLogs;
+            autoStart.Checked = AutoStart.Enabled;
         }
-        catch (Exception)
-        { MessageBox.Show(this, "Window position could not be saved. The connection was stopped and your Windows settings were handled.", "Preferences", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        finally { updating = false; }
     }
-    private async Task SaveRawLogsAsync(CancellationToken token)
+    private void SaveDesktopPreferences()
     {
-        if (logs.TextLength == 0 || MessageBox.Show(this, "Raw logs may contain credentials, addresses and private paths. Save locally anyway?", "Sensitive data", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        using var dialog = new SaveFileDialog { Filter = "Text logs (*.log)|*.log|Text files (*.txt)|*.txt", FileName = "xray-session.log", OverwritePrompt = true };
-        if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        var snapshot = Encoding.UTF8.GetBytes(string.Join(Environment.NewLine, session.Log.ReadAfter(0).Lines) + Environment.NewLine);
-        var path = dialog.FileName;
-        await Task.Run(() => AtomicFile.Write(path, snapshot), token);
+        if (updating || !initialized) return;
+        try
+        {
+            SaveDesktop(desktopPreferences with
+            {
+                ConnectOnOpen = connectOnOpen.Checked, MinimizeToTray = minimizeToTray.Checked, AutoScrollLogs = autoScroll.Checked,
+                RememberWindow = rememberWindow.Checked, Placement = rememberWindow.Checked ? CapturePlacement() : null
+            });
+        }
+        catch (Exception ex) { ApplyPreferences(); ShowError(ex); Render(); }
     }
+    private void SaveDesktop(DesktopPreferences value)
+    {
+        if (desktopUnreadable) desktopStore.SetAsideUnreadable();
+        desktopUnreadable = false;
+        desktopStore.Save(value);
+        desktopPreferences = value;
+    }
+    private void SaveAutoStart()
+    {
+        if (updating || !initialized) return;
+        try { AutoStart.Set(autoStart.Checked); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException)
+        { ApplyPreferences(); ShowError(new InvalidOperationException("Windows did not allow changing the startup setting. " + ex.Message, ex)); Render(); }
+    }
+    private async Task ResetPreferencesAsync(CancellationToken token)
+    {
+        if (!Ask("Reset all settings on this tab and the Diagnostics addresses? Profiles are not touched.", "Reset settings")) return;
+        SaveDesktop(DesktopPreferences.Defaults);
+        await Task.Run(() => AutoStart.Set(false), token);
+        await Task.Run(() => probeStore.Save(ProbePreferences.Defaults), token);
+        probe = ProbePreferences.Defaults; probeUnreadable = false;
+        ApplyPreferences(); diagnostics.ApplyPreferences(probe);
+    }
+
+    // ---- Closing ------------------------------------------------------------------------
+
+    private async void OnClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (allowClose) return;
+        // Windows is ending the session: no time for the async path, so put the proxy back right now.
+        if (e.CloseReason is CloseReason.WindowsShutDown or CloseReason.TaskManagerClosing)
+        {
+            closing = true; timer.Stop(); operation?.Cancel(); healthSource?.Cancel(); connection.ShutdownNow();
+            return;
+        }
+        // Closing the window while connected keeps the connection alive in the tray.
+        if (e.CloseReason == CloseReason.UserClosing && !exitRequested && connection.Active)
+        {
+            e.Cancel = true; Hide();
+            if (!trayHinted) { trayHinted = true; Notify("Still connected", "Xray Desktop keeps running here. Use this icon to disconnect or exit.", ToolTipIcon.Info); }
+            return;
+        }
+        e.Cancel = true; closing = true; operation?.Cancel(); healthSource?.Cancel(); Render();
+        if (!Visible || WindowState == FormWindowState.Minimized) ShowWindow();
+        if (busy) return; // The cancelled command closes the window when it is done.
+        busy = true; timer.Stop();
+        try
+        {
+            await WaitForPollsAsync();
+            if (await TryDisconnectAsync())
+            {
+                SavePlacement();
+                allowClose = true; BeginInvoke((Action)Close);
+            }
+            else StayOpen();
+        }
+        catch (Exception ex) { ShowError(ex); StayOpen(); }
+        finally { busy = false; if (!allowClose) Render(); }
+    }
+    private void StayOpen() { closing = false; exitRequested = false; timer.Start(); }
+    private void SavePlacement()
+    {
+        if (!initialized || desktopUnreadable || !desktopPreferences.RememberWindow) return;
+        // Not worth keeping the app open for; the next start only opens elsewhere.
+        try { SaveDesktop(desktopPreferences with { Placement = CapturePlacement() }); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { session.Log.Add("app", $"Window position not saved: {ex.Message}"); }
+    }
+
+    // Windows asked every program to end, and then another one refused. This app has
+    // already disconnected, so it carries on from there.
+    protected override void WndProc(ref Message m)
+    {
+        const int EndSession = 0x0016;
+        base.WndProc(ref m);
+        if (m.Msg != EndSession || m.WParam != IntPtr.Zero || !closing || IsDisposed) return;
+        StayOpen();
+        lastError = "Windows began to shut down, so the connection was ended. Connect again to continue.";
+        Render();
+    }
+
     protected override void Dispose(bool disposing)
     {
-        if (disposing && !desktopDisposed)
+        if (disposing)
         {
-            desktopDisposed = true; timer.Dispose(); tips.Dispose(); tray.Visible = false; tray.Dispose(); trayMenu.Dispose();
+            timer.Dispose(); tips.Dispose(); addMenu.Dispose(); moreMenu.Dispose();
+            tray.Visible = false; tray.Dispose(); trayMenu.Dispose();
         }
         base.Dispose(disposing);
     }
-
 }

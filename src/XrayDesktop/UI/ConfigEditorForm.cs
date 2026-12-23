@@ -1,5 +1,5 @@
-using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using XrayDesktop.Config;
 
 namespace XrayDesktop.UI;
@@ -7,71 +7,71 @@ namespace XrayDesktop.UI;
 internal sealed class ConfigEditorForm : Form
 {
     private readonly TextBox editor = new() { Multiline = true, AcceptsTab = true, AcceptsReturn = true, WordWrap = false, ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, Font = new Font(FontFamily.GenericMonospace, 10), MaxLength = ProfileStore.MaxConfigBytes };
-    private readonly byte[] original;
-    private readonly string initialText;
-    private readonly bool bom;
-    private readonly Func<byte[], Task<string>> validate;
+    private readonly EditableConfig config;
+    private readonly string shown;
+    private readonly Func<byte[], Task<string?>> validate;
+    private readonly FlowLayoutPanel bar = new() { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(8), WrapContents = true };
     private bool busy;
     internal byte[]? SavedBytes { get; private set; }
 
-    internal ConfigEditorForm(byte[] bytes, Func<byte[], Task<string>> validate)
+    // validate returns null for a valid configuration, otherwise what is wrong.
+    internal ConfigEditorForm(byte[] bytes, Func<byte[], Task<string?>> validate)
     {
-        original = bytes;
+        config = new EditableConfig(bytes);
         this.validate = validate;
-        bom = bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf });
-        initialText = new UTF8Encoding(false, true).GetString(bytes, bom ? 3 : 0, bytes.Length - (bom ? 3 : 0));
-        Text = "Configuration editor (local plaintext)"; StartPosition = FormStartPosition.CenterParent;
+        Text = "Edit configuration"; StartPosition = FormStartPosition.CenterParent; ShowInTaskbar = false;
         AutoScaleDimensions = new SizeF(96, 96); AutoScaleMode = AutoScaleMode.Dpi;
         MinimumSize = new Size(500, 340); Size = new Size(850, 650);
-        editor.Text = initialText;
-        initialText = editor.Text;
+        editor.Text = config.Text;
+        shown = editor.Text;
         var hint = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(8, 6, 8, 4), ForeColor = SystemColors.GrayText,
-            Text = "Edit the raw local configuration. Save writes the file and closes this window; Validate asks Xray to check the current text without saving. The file is plaintext, so keep the folder private." };
-        var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(8), WrapContents = true };
-        Add(bar, "Save changes", () => { try { SavedBytes = GetBytes(); DialogResult = DialogResult.OK; Close(); } catch (Exception ex) { ShowError(ex); } }, primary: true);
-        Add(bar, "Format strict JSON", Format);
-        var check = new Button { Text = "Validate with Xray", AutoSize = true };
-        check.Click += async (_, _) =>
-        {
-            busy = true; bar.Enabled = false; editor.ReadOnly = true;
-            try { MessageBox.Show(this, await validate(GetBytes()), "Validation", MessageBoxButtons.OK); }
-            catch (Exception ex) { ShowError(ex); }
-            finally { busy = false; bar.Enabled = true; editor.ReadOnly = false; }
-        };
-        bar.Controls.Add(check);
-        Add(bar, "Cancel", Close);
+            Text = "Xray checks the configuration when you save. It is stored as plain text next to the app, so keep the folder private." };
+        var save = Add("Save", () => RunAsync(SaveAsync));
+        save.Font = new Font(save.Font, FontStyle.Bold); save.MinimumSize = new Size(130, 32);
+        Add("Check with Xray", () => RunAsync(CheckAsync));
+        Add("Format", () => { Format(); return Task.CompletedTask; });
+        Add("Cancel", () => { Close(); return Task.CompletedTask; });
         Controls.Add(editor); Controls.Add(hint); Controls.Add(bar);
         FormClosing += (_, e) =>
         {
             if (busy) { e.Cancel = true; return; }
-            if (SavedBytes is null && editor.Text != initialText && MessageBox.Show(this, "Discard unsaved changes?", "Editor", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) e.Cancel = true;
+            if (SavedBytes is null && editor.Text != shown && MessageBox.Show(this, "Discard unsaved changes?", "Editor", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) e.Cancel = true;
         };
     }
 
-    private byte[] GetBytes()
+    private byte[] GetBytes() => config.ToBytes(editor.Text == shown ? config.Text : editor.Text);
+
+    private async Task RunAsync(Func<Task> action)
     {
-        if (editor.Text == initialText) return original;
-        var bytes = new UTF8Encoding(false, true).GetBytes(editor.Text);
-        if (bom) bytes = [0xef, 0xbb, 0xbf, .. bytes];
-        if (bytes.Length > ProfileStore.MaxConfigBytes) throw new InvalidDataException("Configuration exceeds 10 MiB.");
-        return bytes;
+        busy = true; bar.Enabled = false; editor.ReadOnly = true;
+        try { await action(); }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Configuration", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        finally { busy = false; bar.Enabled = true; editor.ReadOnly = false; }
+        if (SavedBytes is not null) { DialogResult = DialogResult.OK; Close(); }
+    }
+    private async Task SaveAsync()
+    {
+        var bytes = GetBytes();
+        if (await validate(bytes) is { } problem &&
+            MessageBox.Show(this, problem + "\n\nSave it anyway? The profile will not connect until this is fixed.", "Configuration", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        SavedBytes = bytes;
+    }
+    private async Task CheckAsync()
+    {
+        var problem = await validate(GetBytes());
+        MessageBox.Show(this, problem ?? "Xray accepts this configuration.", "Configuration", MessageBoxButtons.OK, problem is null ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
     }
     private void Format()
     {
-        try
-        {
-            using var json = JsonDocument.Parse(editor.Text);
-            editor.Text = JsonSerializer.Serialize(json.RootElement, new JsonSerializerOptions { WriteIndented = true });
-        }
-        catch (JsonException) { MessageBox.Show(this, "Formatting requires strict JSON. JSONC comments/trailing commas are not removed automatically.", "Format", MessageBoxButtons.OK, MessageBoxIcon.Information); }
+        try { if (JsonNode.Parse(editor.Text) is { } json) editor.Text = ConfigJson.Format(json); }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        { MessageBox.Show(this, "Only plain JSON can be formatted. Comments, trailing commas and mistakes have to be fixed by hand first, so nothing you wrote is lost.", "Format", MessageBoxButtons.OK, MessageBoxIcon.Information); }
     }
-    private static Button Add(FlowLayoutPanel bar, string text, Action action, bool primary = false)
+    private Button Add(string text, Func<Task> action)
     {
         var button = new Button { Text = text, AutoSize = true };
-        if (primary) { button.Font = new Font(button.Font, FontStyle.Bold); button.MinimumSize = new Size(130, 32); }
-        button.Click += (_, _) => action();
+        button.Click += async (_, _) => await action();
         bar.Controls.Add(button);
         return button;
     }
-    private void ShowError(Exception ex) => MessageBox.Show(this, ex.Message, "Configuration", MessageBoxButtons.OK, MessageBoxIcon.Error);
 }

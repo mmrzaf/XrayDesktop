@@ -3,12 +3,20 @@ using System.Runtime.InteropServices;
 
 namespace XrayDesktop.UI;
 
-// Notification-area icons are drawn at startup so the portable ZIP needs no image assets.
+// The app icon, and the same mark in a status color for the notification area.
 internal static class StatusIcons
 {
-    internal static readonly Icon Off = Create(Color.FromArgb(128, 128, 128));
-    internal static readonly Icon Busy = Create(Color.FromArgb(230, 160, 20));
-    internal static readonly Icon On = Create(Color.FromArgb(34, 160, 80));
+    internal static readonly Icon App = LoadApp();
+    internal static readonly Icon Off = Create(Color.FromArgb(120, 120, 120));
+    internal static readonly Icon Busy = Create(Color.FromArgb(214, 140, 0));
+    internal static readonly Icon On = Create(Color.FromArgb(24, 140, 68));
+
+    private static Icon LoadApp()
+    {
+        using var stream = typeof(StatusIcons).Assembly.GetManifestResourceStream("app.ico")
+            ?? throw new InvalidOperationException("The application icon is missing.");
+        return new Icon(stream);
+    }
 
     private static Icon Create(Color color)
     {
@@ -17,18 +25,17 @@ internal static class StatusIcons
         {
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using var fill = new SolidBrush(color);
-            using var outline = new Pen(Color.FromArgb(110, 0, 0, 0), 2);
-            graphics.FillEllipse(fill, 3, 3, 26, 26);
-            graphics.DrawEllipse(outline, 3, 3, 26, 26);
+            using var stroke = new Pen(Color.White, 4f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            graphics.FillEllipse(fill, 1, 1, 30, 30);
+            graphics.DrawLine(stroke, 9f, 16f, 22f, 16f);
+            graphics.DrawLines(stroke, [new PointF(16.5f, 10f), new PointF(22.5f, 16f), new PointF(16.5f, 22f)]);
         }
         var handle = bitmap.GetHicon();
         try
         {
-            using var temporary = Icon.FromHandle(handle);
-            using var stream = new MemoryStream();
-            temporary.Save(stream);
-            stream.Position = 0;
-            return new Icon(stream);
+            // The clone owns its own handle and keeps the full color depth.
+            using var borrowed = Icon.FromHandle(handle);
+            return (Icon)borrowed.Clone();
         }
         finally { _ = DestroyIcon(handle); }
     }

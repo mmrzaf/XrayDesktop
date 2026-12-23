@@ -62,7 +62,7 @@ function Invoke-HeadlessCheck {
     }
 }
 
-$usage = 'Usage: XrayDesktop.exe [--version | --self-test | --help]'
+$usage = 'Usage: XrayDesktop.exe [--background | --version | --self-test | --help]'
 Invoke-HeadlessCheck -Arguments @('--version') -ExpectedExitCode 0 -ExpectedOutput $ExpectedVersion
 Invoke-HeadlessCheck -Arguments @('--self-test') -ExpectedExitCode 0 `
     -ExpectedOutput "PASS: Xray Desktop $ExpectedVersion; Windows x64; target Xray 26.11.9."
