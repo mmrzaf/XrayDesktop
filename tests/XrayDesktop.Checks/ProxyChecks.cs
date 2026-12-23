@@ -3,10 +3,11 @@ using System.Net.Sockets;
 using System.Text;
 using XrayDesktop.Config;
 using XrayDesktop.Windows;
+using static XrayDesktop.Checks.Check;
 
 namespace XrayDesktop.Checks;
 
-internal static class PhaseTwoChecks
+internal static class ProxyChecks
 {
     private static readonly ProxySettings Original = new(ProxySettings.Direct | ProxySettings.AutoUrl | ProxySettings.AutoDetect, "old:8080", "old-bypass", "https://example.invalid/private.pac");
     private static readonly ProxySettings Applied = new(3, "127.0.0.1:12345", ProxySettings.ManagedBypass, Original.Pac);
@@ -38,10 +39,10 @@ internal static class PhaseTwoChecks
         ("WinINet x64 structure size and field alignment", SystemProxy.ValidateNativeLayout),
         ("DPAPI journal round trip refuses overwrite and corruption", EncryptedJournal),
         ("HTTPS probe sends anonymous CONNECT only to the explicit proxy", ProxyProbe),
+        ("Start with Windows command names the program it runs", AutoStartCommand),
         ("HTTPS acquisition probe distinguishes timeout from user cancellation", ProxyTimeout)
     ];
 
-    private static void Assert(bool condition) { if (!condition) throw new InvalidOperationException("Assertion failed."); }
     private static void Throws(Action run)
     {
         try { run(); } catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception || ex is InvalidDataException) { return; }
@@ -51,7 +52,7 @@ internal static class PhaseTwoChecks
     private sealed class MemoryStore : IProxyJournalStore
     {
         internal ProxyJournal? Pending;
-        internal bool FailLoad, FailCreate;
+        internal bool FailLoad, FailCreate, WasSetAside;
         public string UserSid => "test-user";
         public ProxyJournal? Load() => FailLoad ? throw new InvalidDataException("unreadable journal") : Pending;
         public void Create(ProxyJournal journal)
@@ -60,6 +61,7 @@ internal static class PhaseTwoChecks
             Pending = journal;
         }
         public void Delete() => Pending = null;
+        public void SetAside() { FailLoad = false; Pending = null; WasSetAside = true; }
     }
     private sealed class FakeSystem(MemoryStore store) : ISystemProxy
     {
@@ -190,7 +192,10 @@ internal static class PhaseTwoChecks
     private static void CorruptJournal()
     {
         var f = new Fixture(); f.Store.FailLoad = true; Throws(f.Acquire); Throws(f.Controller.Restore);
-        Assert(f.Controller.Status.State == ProxyState.RecoveryRequired && f.System.Writes == 0);
+        Assert(f.Controller.Status.State == ProxyState.UnreadableRecord && f.Controller.Status.Current == Original && f.System.Writes == 0);
+        f.Controller.SetAsideUnreadableRecord();
+        Assert(f.Store.WasSetAside && f.System.Writes == 0 && f.System.Current == Original && f.Controller.Status.State == ProxyState.External);
+        f.Acquire(); Throws(f.Controller.SetAsideUnreadableRecord); Assert(f.Store.Pending is not null);
     }
     private static void IneligibleEndpoints()
     {
@@ -217,7 +222,7 @@ internal static class PhaseTwoChecks
             Throws(() => store.Create(Journal())); Assert(File.ReadAllBytes(file).SequenceEqual(before));
             var wrongUser = new ProxyRecovery(path, "other-user"); Throws(() => wrongUser.Load());
             File.WriteAllBytes(file, [1, 2, 3]); Throws(() => store.Load()); Assert(File.Exists(file));
-            store.Delete(); Assert(store.Load() is null);
+            store.SetAside(); Assert(store.Load() is null && Directory.GetFiles(path).Length == 1);
         }
         finally { Directory.Delete(path, true); }
     }
@@ -226,6 +231,13 @@ internal static class PhaseTwoChecks
         var settings = new SystemProxy().Read();
         settings.Validate(); // never log sensitive server, bypass or PAC values
     }
+    private static void AutoStartCommand()
+    {
+        var command = AutoStart.Command(@"C:\My Apps\XrayDesktop.exe");
+        Assert(command == "\"C:\\My Apps\\XrayDesktop.exe\" --background" && AutoStart.Target(command) == @"C:\My Apps\XrayDesktop.exe");
+        Assert(AutoStart.Target("plain.exe") == "plain.exe");
+    }
+    private static readonly Uri Destination = new("https://example.com/");
     private static void ProxyTimeout() => ProxyTimeoutAsync().GetAwaiter().GetResult();
     private static async Task ProxyTimeoutAsync()
     {
@@ -234,14 +246,14 @@ internal static class PhaseTwoChecks
         var endpoint = Endpoint with { Port = ((IPEndPoint)listener.LocalEndpoint).Port };
         try
         {
-            await HttpProxyProbe.VerifyAsync(endpoint, HttpProxyProbe.TestUri, TimeSpan.FromMilliseconds(250), CancellationToken.None);
+            await HttpProxyProbe.VerifyAsync(endpoint, Destination, TimeSpan.FromMilliseconds(250), CancellationToken.None);
             throw new InvalidOperationException("Expected a timeout.");
         }
         catch (TimeoutException) { }
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
         try
         {
-            await HttpProxyProbe.VerifyAsync(endpoint, HttpProxyProbe.TestUri, TimeSpan.FromSeconds(5), cancelled.Token);
+            await HttpProxyProbe.VerifyAsync(endpoint, Destination, TimeSpan.FromSeconds(5), cancelled.Token);
             throw new InvalidOperationException("Expected cancellation.");
         }
         catch (OperationCanceledException) when (cancelled.IsCancellationRequested) { }
@@ -253,7 +265,7 @@ internal static class PhaseTwoChecks
         using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var endpoint = Endpoint with { Port = ((IPEndPoint)listener.LocalEndpoint).Port };
-        var probe = HttpProxyProbe.VerifyAsync(endpoint, timeout.Token);
+        var probe = HttpProxyProbe.VerifyAsync(endpoint, Destination, TimeSpan.FromSeconds(5), timeout.Token);
         try
         {
             using var client = await listener.AcceptTcpClientAsync(timeout.Token);
@@ -270,7 +282,7 @@ internal static class PhaseTwoChecks
             }
             await stream.WriteAsync("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), timeout.Token);
             try { await probe; }
-            catch (System.Net.Http.HttpRequestException) { return; }
+            catch (IOException) { return; }
             catch (InvalidOperationException) { return; }
             throw new InvalidOperationException("Rejected proxy request unexpectedly succeeded.");
         }

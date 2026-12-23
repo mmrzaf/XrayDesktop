@@ -14,7 +14,7 @@ internal static class Program
         {
             try
             {
-                PhaseOneChecks.RealCore(Path.Combine(args[1], "xray.exe"));
+                CoreChecks.RealCore(Path.Combine(args[1], "xray.exe"));
                 Console.WriteLine("PASS: packaged Xray integration.");
                 return 0;
             }
@@ -31,6 +31,7 @@ internal static class Program
             ("Version selects headless mode", () => Expect(StartupMode.Version, Bootstrap.ParseArguments(["--version"]))),
             ("Self-test selects headless mode", () => Expect(StartupMode.SelfTest, Bootstrap.ParseArguments(["--self-test"]))),
             ("Help selects headless mode", () => Expect(StartupMode.Help, Bootstrap.ParseArguments(["--help"]))),
+            ("Sign-in start selects the hidden desktop", () => Expect(StartupMode.Background, Bootstrap.ParseArguments(["--background"]))),
             ("Unknown argument is rejected", () => Expect(StartupMode.Invalid, Bootstrap.ParseArguments(["--unknown"]))),
             ("Multiple arguments are rejected", () => Expect(StartupMode.Invalid, Bootstrap.ParseArguments(["--version", "--self-test"]))),
             ("Application and test version metadata match", () => Expect(typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion, Bootstrap.Version)),
@@ -38,7 +39,7 @@ internal static class Program
             ("Headless self-test reports success", CheckSelfTest)
         };
 
-        checks = [.. checks, .. PhaseOneChecks.All, .. PhaseTwoChecks.All, .. PhaseThreeChecks.All, .. PhaseFourChecks.All, .. PhaseFiveChecks.All, .. PhaseSixChecks.All];
+        checks = [.. checks, .. CoreChecks.All, .. ProxyChecks.All, .. DiagnosticChecks.All, .. DesktopChecks.All, .. ConfigChecks.All, .. ConnectChecks.All, .. ProfileChecks.All];
         var failures = 0;
         foreach (var check in checks)
         {
@@ -65,19 +66,19 @@ internal static class Program
         }
         else
         {
-            try { PhaseOneChecks.RealCore(); Console.WriteLine("PASS: real Xray integration."); }
+            try { CoreChecks.RealCore(); Console.WriteLine("PASS: real Xray integration."); }
             catch (Exception exception) { failures++; Console.Error.WriteLine($"FAIL: real Xray integration: {exception}"); }
         }
         if (Environment.GetEnvironmentVariable("XRAY_TEST_WININET_READ") == "1")
         {
-            try { PhaseTwoChecks.ReadNativeSettings(); Console.WriteLine("PASS: native WinINet read-only check."); }
+            try { ProxyChecks.ReadNativeSettings(); Console.WriteLine("PASS: native WinINet read-only check."); }
             catch (Exception) { failures++; Console.Error.WriteLine("FAIL: native WinINet read-only check."); }
         }
         else Console.WriteLine("SKIP: native WinINet read-only check (XRAY_TEST_WININET_READ not set).");
         if (Environment.GetEnvironmentVariable("XRAY_TEST_UI") == "1")
         {
-            try { PhaseFourChecks.ConstructHiddenForm(); Console.WriteLine("PASS: hidden WinForms construction check."); }
-            catch (Exception exception) { failures++; Console.Error.WriteLine($"FAIL: hidden WinForms construction: {exception.Message}"); }
+            try { DesktopChecks.ConstructHiddenForm(); Console.WriteLine("PASS: hidden WinForms construction check."); }
+            catch (Exception exception) { failures++; Console.Error.WriteLine($"FAIL: hidden WinForms construction: {exception}"); }
         }
         else Console.WriteLine("SKIP: hidden WinForms construction (XRAY_TEST_UI not set).");
         return failures == 0 ? 0 : 1;

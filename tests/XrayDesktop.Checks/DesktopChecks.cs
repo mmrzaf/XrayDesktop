@@ -1,13 +1,16 @@
 using System.Drawing;
 using System.Text.Json;
 using System.Windows.Forms;
+using XrayDesktop.App;
 using XrayDesktop.Config;
 using XrayDesktop.Storage;
 using XrayDesktop.UI;
+using XrayDesktop.Windows;
+using static XrayDesktop.Checks.Check;
 
 namespace XrayDesktop.Checks;
 
-internal static class PhaseFourChecks
+internal static class DesktopChecks
 {
     internal static (string Name, Action Run)[] All =>
     [
@@ -22,7 +25,8 @@ internal static class PhaseFourChecks
         ("Partially visible placement is clamped to working area", PartialMonitor),
         ("Small working area wins over nominal minimum", SmallMonitor),
         ("Profile settings write respects the read size limit", ProfileSize),
-        ("Profile reset preserves referenced configuration files", ProfileReset),
+        ("Preferences saved by an older version still load", OlderPreferences),
+        ("Status never claims Windows uses a connection it does not", Status),
         ("Log buffer bound includes Windows line separators", LogBound)
     ];
 
@@ -30,16 +34,6 @@ internal static class PhaseFourChecks
     private static readonly Rectangle Left = new(-1280, 0, 1280, 984);
     private static readonly Size Minimum = new(620, 460);
 
-    private static void Assert(bool value) { if (!value) throw new InvalidOperationException("Assertion failed."); }
-    private static void Throws<T>(Action action) where T : Exception
-    { try { action(); } catch (T) { return; } throw new InvalidOperationException($"Expected {typeof(T).Name}."); }
-    private static void WithDirectory(Action<string> action)
-    {
-        var path = Path.Combine(Path.GetTempPath(), "XrayDesktop-check-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(path);
-        try { action(path); }
-        finally { Directory.Delete(path, recursive: true); }
-    }
     private static void Defaults() => WithDirectory(root =>
     {
         var value = new DesktopPreferenceStore(root).Load();
@@ -111,13 +105,21 @@ internal static class PhaseFourChecks
         Throws<InvalidDataException>(() => store.Save(new(1, [profile], profile.Id)));
         Assert(File.ReadAllBytes(path).SequenceEqual(before));
     });
-    private static void ProfileReset() => WithDirectory(root =>
+    private static void OlderPreferences() => WithDirectory(root =>
     {
-        var store = new ProfileStore(root); var path = Path.Combine(root, "user.json"); File.WriteAllText(path, "{}");
-        var profile = store.Import(path, false); var copy = store.Import(path, true);
-        store.Save(new(1, [profile, copy], profile.Id)); store.Save(new(1, [], null));
-        Assert(store.Load().Profiles.Count == 0 && File.ReadAllText(path) == "{}" && File.ReadAllText(copy.Path) == "{}");
+        File.WriteAllText(Path.Combine(root, "desktop.json"), """{"Version":1,"MinimizeToTray":true,"RememberWindow":true,"AutoScrollLogs":false,"Placement":null}""");
+        Assert(new DesktopPreferenceStore(root).Load() == new DesktopPreferences(1, true, true, false, null, ConnectOnOpen: false));
     });
+    private static void Status()
+    {
+        static StatusView View(ConnectionState state, ProxyState proxy) => StatusView.Create(state, proxy, "Home", TimeSpan.FromMinutes(61), hasProfile: true);
+        Assert(View(ConnectionState.Connected, ProxyState.Managed) is { Title: "Connected", Tone: StatusTone.Good, Notice: null } good && good.Detail.Contains("1 h 01 min", StringComparison.Ordinal));
+        foreach (var lost in new[] { ProxyState.Conflict, ProxyState.RecoveryRequired, ProxyState.External, ProxyState.Unmanaged })
+            Assert(View(ConnectionState.Connected, lost) is { Tone: StatusTone.Problem } view && !view.Detail.Contains("Windows apps use", StringComparison.Ordinal));
+        Assert(View(ConnectionState.Disconnected, ProxyState.External).Detail.Contains("another program", StringComparison.Ordinal));
+        foreach (var pending in new[] { ProxyState.Conflict, ProxyState.RecoveryRequired, ProxyState.UnreadableRecord })
+            Assert(View(ConnectionState.Disconnected, pending).Notice is not null);
+    }
     private static void LogBound()
     {
         var log = new LogBuffer();
