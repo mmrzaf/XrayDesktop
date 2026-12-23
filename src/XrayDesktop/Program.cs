@@ -21,17 +21,19 @@ internal static class Program
             case StartupMode.Guard:
                 Bootstrap.TryParseGuard(args, out var parentId, out var journalId);
                 return ProxyGuard.Run(parentId, journalId);
-            case StartupMode.Desktop:
+            case StartupMode.Desktop or StartupMode.Background:
                 ApplicationConfiguration.Initialize();
                 try
                 {
                     using var instance = new SingleInstance();
                     if (!instance.Acquired)
                     {
-                        instance.SignalRunningInstance();
+                        if (instance.RunsInAnotherSession)
+                            MessageBox.Show("Xray Desktop is already running in another Windows session of your account. Exit it there first.", Bootstrap.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        else instance.SignalRunningInstance();
                         return 0;
                     }
-                    using var form = new MainForm();
+                    using var form = new MainForm(startInBackground: Bootstrap.ParseArguments(args) == StartupMode.Background);
                     instance.OnShowRequested(() => { if (form.IsHandleCreated && !form.IsDisposed) form.BeginInvoke(new Action(form.ShowWindow)); });
                     Application.Run(form);
                 }

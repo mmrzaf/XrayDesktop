@@ -5,11 +5,13 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <PlatformTarget>x64</PlatformTarget>
     <AssemblyTitle>Xray Desktop</AssemblyTitle>
     <Product>Xray Desktop</Product>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
     <InternalsVisibleTo Include="XrayDesktop.Checks" />
   </ItemGroup>
 </Project>

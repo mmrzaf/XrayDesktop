@@ -12,9 +12,7 @@ internal static class RemoteDiscovery
         List<RemoteTarget> targets = [];
         try
         {
-            ReadOnlyMemory<byte> content = bytes;
-            if (bytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) content = content[3..];
-            using var document = JsonDocument.Parse(content, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            using var document = ConfigJson.Parse(bytes);
             if (!Property(document.RootElement, "outbounds", out var outbounds) || outbounds.ValueKind != JsonValueKind.Array) return targets;
             foreach (var outbound in outbounds.EnumerateArray())
             {

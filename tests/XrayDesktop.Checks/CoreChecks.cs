@@ -9,46 +9,30 @@ using XrayDesktop.Core;
 using XrayDesktop.Diagnostics;
 using XrayDesktop.Storage;
 using XrayDesktop.Windows;
+using static XrayDesktop.Checks.Check;
 
 namespace XrayDesktop.Checks;
 
-internal static class PhaseOneChecks
+internal static class CoreChecks
 {
     internal static (string Name, Action Run)[] All =>
     [
         ("JSONC discovery preserves dynamic ports and IPv6", Inspect),
         ("Unsafe or ambiguous endpoints are not selected", UnsafeEndpoints),
         ("Malformed JSON inspection is advisory", () => Assert(ConfigInspector.Inspect("{"u8.ToArray()).Warnings.Count > 0)),
-        ("Profile references and copies preserve exact bytes", Profiles),
         ("Run snapshot is immutable and cleaned", Snapshot),
+        ("Snapshots of a crashed run are removed at the next start", StaleSnapshots),
         ("Log buffer bounds count and line length", Logs),
+        ("Log buffer returns only the requested sources", LogSources),
         ("Core version parser and command arguments", Commands),
+        ("Leftover Xray environment variables never reach the core", CoreEnvironment),
+        ("Core output is reduced to its readable cause", CoreCause),
         ("Missing core fails without launch", MissingCore),
         ("Windows TCP listener owner lookup", ListenerOwners),
         ("Owned child exits and drains streams", ChildExit),
         ("Owned child is terminated on disposal", ChildStop)
     ];
 
-    private static void Assert(bool condition) { if (!condition) throw new InvalidOperationException("Assertion failed."); }
-    private static void Throws<T>(Action run) where T : Exception
-    {
-        try { run(); } catch (T) { return; }
-        throw new InvalidOperationException($"Expected {typeof(T).Name}.");
-    }
-    private static void WithDirectory(Action<string> run)
-    {
-        var path = Path.Combine(Path.GetTempPath(), $"Xray Desktop – {Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        Exception? failure = null;
-        try { run(path); }
-        catch (Exception ex) { failure = ex; throw; }
-        finally
-        {
-            try { Directory.Delete(path, recursive: true); }
-            catch (Exception cleanup) when (failure is not null)
-            { throw new AggregateException("Fixture and temporary-directory cleanup both failed.", failure, cleanup); }
-        }
-    }
     private static void Inspect()
     {
         var bytes = """
@@ -71,25 +55,14 @@ internal static class PhaseOneChecks
               {"protocol":"http","listen":"0.0.0.0","port":1235},
               {"protocol":"socks","listen":"127.0.0.1","port":"1-2"},
               {"protocol":"http","listen":"127.0.0.1","port":5678,"settings":{"accounts":[{}]}},
+              {"protocol":"mixed","listen":"127.0.0.1","port":5679,"settings":{"users":[{}]}},
               {"protocol":"http","listen":"127.0.0.1","port":9876,"port":9877},
               {"protocol":"http","listen":"127.0.0.1","port":5432,"streamSettings":{"network":"ws"}}
             ]}
             """u8.ToArray();
         var inspection = ConfigInspector.Inspect(bytes);
-        Assert(inspection.Endpoints.Count == 1 && inspection.Endpoints[0].Authenticated && inspection.Warnings.Count == 5);
+        Assert(inspection.Endpoints.Count == 2 && inspection.Endpoints.All(e => e.Authenticated) && inspection.Endpoints[1].Protocol == "socks" && inspection.Warnings.Count == 5);
     }
-    private static void Profiles() => WithDirectory(root =>
-    {
-        var source = Path.Combine(root, "source.jsonc"); var bytes = "{ /* comment */ \"unknown\": 1 }\n"u8.ToArray(); File.WriteAllBytes(source, bytes);
-        var store = new ProfileStore(Path.Combine(root, "data"));
-        var reference = store.Import(source, false); var copy = store.Import(source, true);
-        Assert(reference.Path == source && copy.Path != source && copy.WorkingDirectory == root);
-        Assert(File.ReadAllBytes(copy.Path).SequenceEqual(bytes));
-        store.Save(new(1, [reference, copy], copy.Id)); var loaded = store.Load();
-        Assert(loaded.ActiveId == copy.Id && loaded.Profiles.SequenceEqual(new[] { reference, copy }));
-        ProfileStore.SaveConfig(copy.Path, "{}"u8.ToArray()); Assert(File.ReadAllBytes(source).SequenceEqual(bytes));
-        File.WriteAllText(Path.Combine(store.DataDirectory, "settings.json"), "invalid"); Throws<System.Text.Json.JsonException>(() => store.Load());
-    });
     private static void Snapshot() => WithDirectory(root =>
     {
         string path;
@@ -99,6 +72,20 @@ internal static class PhaseOneChecks
         }
         Assert(!File.Exists(path));
     });
+    private static void StaleSnapshots() => WithDirectory(root =>
+    {
+        var abandoned = new RunSnapshot(root, "{}"u8.ToArray(), root);
+        var foreign = Path.Combine(root, "runtime", "notes"); Directory.CreateDirectory(foreign);
+        Assert(File.Exists(abandoned.Path));
+        Assert(RunSnapshot.RemoveStale(root) == 1 && !File.Exists(abandoned.Path) && Directory.Exists(foreign));
+        Assert(RunSnapshot.RemoveStale(Path.Combine(root, "missing")) == 0);
+    });
+    private static void LogSources()
+    {
+        var log = new LogBuffer(); log.Add("app", "one"); var start = log.ReadAfter(0).Id; log.Add("stdout", "two"); log.Add("app", "three"); log.Add("stderr", "four");
+        var lines = log.ReadAfter(start, "stdout", "stderr").Lines;
+        Assert(lines.Length == 2 && lines[0].EndsWith("two", StringComparison.Ordinal) && lines[1].EndsWith("four", StringComparison.Ordinal));
+    }
     private static void Logs()
     {
         var log = new LogBuffer();
@@ -113,6 +100,26 @@ internal static class PhaseOneChecks
         var core = new XrayProcess(root); var config = Path.Combine(root, "config space.json"); var info = core.BuildStartInfo(root, "run", "-c", config);
         Assert(info.FileName == Path.Combine(root, "xray.exe") && info.ArgumentList.SequenceEqual(new[] { "run", "-c", config }) && !info.UseShellExecute);
     });
+    private static void CoreEnvironment() => WithDirectory(root =>
+    {
+        string[] names = ["XRAY_LOCATION_CONFDIR", "xray.location.asset", "XRAY_JSON_STRICT"];
+        foreach (var name in names) Environment.SetEnvironmentVariable(name, "leftover");
+        try
+        {
+            var environment = new XrayProcess(root).BuildStartInfo(root, "version").Environment;
+            Assert(!environment.Values.Contains("leftover") && environment["XRAY_LOCATION_ASSET"] == root);
+        }
+        finally { foreach (var name in names) Environment.SetEnvironmentVariable(name, null); }
+    });
+    private static void CoreCause()
+    {
+        const string prefix = "08:11:15 [stdout] Failed to start: main: failed to load config files: [C:\\x\\config.json] > ";
+        Assert(CoreOutput.Cause(["08:11:14 [stdout] banner", prefix + "infra/conf: failed to build outbound config with tag proxy > infra/conf: vless without TLS is prohibited", " "]) == "vless without TLS is prohibited");
+        Assert(CoreOutput.Cause([prefix + "common/geodata: failed to check code X from geosite.dat > EOF"]) == "failed to check code X from geosite.dat (EOF)");
+        Assert(CoreOutput.Cause(["Failed to start: simple failure"]) == "simple failure");
+        // Warnings mention errors too; they are not the reason Xray ended.
+        Assert(CoreOutput.Cause(["2026/01/02 10:00:00 [Warning] common/errors: The feature is deprecated"]) is null && CoreOutput.Cause([]) is null);
+    }
     private static void MissingCore() => WithDirectory(root =>
     {
         var session = new SessionController(root, root);
@@ -132,7 +139,7 @@ internal static class PhaseOneChecks
         // dotnet run uses the checks apphost. When hosted by dotnet directly, pass the assembly explicitly.
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Missing current executable.");
         var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) info.ArgumentList.Add(typeof(PhaseOneChecks).Assembly.Location);
+        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) info.ArgumentList.Add(typeof(CoreChecks).Assembly.Location);
         info.ArgumentList.Add(arg); return info;
     }
     private static void ChildExit() => ChildExitAsync().GetAwaiter().GetResult();
@@ -167,23 +174,26 @@ internal static class PhaseOneChecks
     }
     private static async Task RealCoreAsync(string root, string executable)
     {
-        // The supplied core was already verified by CI. Run it in place, leaving
-        // its executable and assets outside the disposable configuration directory.
-        // Windows can retain an executable image/AV handle after process exit.
-        executable = Path.GetFullPath(executable);
-        if (!Path.GetFileName(executable).Equals("xray.exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(executable))
-            throw new FileNotFoundException("XRAY_TEST_CORE must point to an existing xray.exe.", executable);
         var session = new SessionController(Path.GetDirectoryName(executable)!, Path.Combine(root, "data"));
         using var token = new CancellationTokenSource(TimeSpan.FromSeconds(90));
         Console.WriteLine("Integration: core version and malformed configuration");
         await session.CheckAsync(token.Token); Assert(session.Version?.IsBaseline == true);
         var invalid = await session.ValidateAsync("{"u8.ToArray(), root, token.Token);
-        Assert(invalid.ExitCode != 0 && !session.HasChild && session.LastValidationOutput.Count > 0);
+        Assert(invalid.ExitCode != 0 && !session.HasChild && CoreOutput.Cause(invalid.Output) is not null);
         Console.WriteLine("Integration: validate generated share-link configurations");
-        foreach (var (name, link) in PhaseSixChecks.SampleLinks())
+        foreach (var (name, link) in ConnectChecks.SampleLinks())
         {
             var generated = await session.ValidateAsync(ShareLink.Parse(link).Config, root, token.Token);
             if (generated.ExitCode != 0) throw new InvalidOperationException($"Xray rejected the generated '{name}' configuration: {string.Join(" | ", generated.Output)}");
+        }
+        Console.WriteLine("Integration: report why a busy port stops the core");
+        using (var occupied = new TcpListener(IPAddress.Loopback, 0))
+        {
+            occupied.Start();
+            var taken = new Inbound("busy", "http", IPAddress.Loopback, ((IPEndPoint)occupied.LocalEndpoint).Port, false);
+            var busyConfig = ConfigUpgrade.AddLoopbackHttp("""{"outbounds":[{"protocol":"freedom"}]}"""u8.ToArray(), taken.Port);
+            try { await session.StartAsync(busyConfig, root, taken, token.Token); throw new InvalidOperationException("A busy port was accepted."); }
+            catch (InvalidOperationException ex) { Assert(ex.Message.Contains("Xray says: ", StringComparison.Ordinal) && !session.HasChild); }
         }
         int httpPort, socksPort;
         using var origin = new TcpListener(IPAddress.Loopback, 0);

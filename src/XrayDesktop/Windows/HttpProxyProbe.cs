@@ -1,29 +1,27 @@
+using System.Net.Http;
 using XrayDesktop.Config;
 using XrayDesktop.Diagnostics;
 
 namespace XrayDesktop.Windows;
 
+// Proves that traffic passes through the server: one HTTPS request through the
+// local listener, with no way around it. Failures carry the text the user sees.
 internal static class HttpProxyProbe
 {
-    internal static readonly Uri TestUri = new("https://example.com/");
-    internal static Task VerifyAsync(Inbound endpoint, CancellationToken token) => VerifyAsync(endpoint, TestUri, token);
-
-    // Explicit approved request only. Share the no-bypass handler with diagnostics.
-    internal static Task VerifyAsync(Inbound endpoint, Uri destination, CancellationToken token) => VerifyAsync(endpoint, destination, TimeSpan.FromSeconds(10), token);
+    private const string Advice = "Check that your internet works and that the link or server is still valid.";
 
     internal static async Task VerifyAsync(Inbound endpoint, Uri destination, TimeSpan limit, CancellationToken token)
     {
         if (endpoint.Protocol != "http") throw new InvalidOperationException("HTTP listener required.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(limit);
-        try
-        {
-            var status = await NetworkProbes.HttpsAsync(destination, endpoint, timeout.Token).ConfigureAwait(false);
-            if (status is < 200 or >= 300) throw new InvalidOperationException($"HTTPS proxy test returned HTTP {status}; Windows proxy was not enabled.");
-        }
-        catch (OperationCanceledException ex) when (!token.IsCancellationRequested && timeout.IsCancellationRequested)
-        {
-            throw new TimeoutException("HTTPS proxy verification timed out; Windows proxy was not enabled.", ex);
-        }
+        int status;
+        try { status = await NetworkProbes.HttpsAsync(destination, endpoint, timeout.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
+        { throw new TimeoutException($"Xray started, but the server did not answer within {limit.TotalSeconds:0.#} seconds. {Advice}", ex); }
+        catch (HttpRequestException ex)
+        { throw new IOException($"Xray started, but the test request could not get through the server. {Advice}", ex); }
+        if (status is < 200 or >= 300)
+            throw new InvalidOperationException($"The test page {destination.Host} answered with HTTP {status} instead of success, so the connection was not used. The server may be expired or blocked, or the test address on the Diagnostics tab may be wrong.");
     }
 }

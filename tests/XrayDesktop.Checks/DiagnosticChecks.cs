@@ -9,10 +9,11 @@ using System.Text;
 using XrayDesktop.Config;
 using XrayDesktop.Diagnostics;
 using XrayDesktop.Windows;
+using static XrayDesktop.Checks.Check;
 
 namespace XrayDesktop.Checks;
 
-internal static class PhaseThreeChecks
+internal static class DiagnosticChecks
 {
     internal static (string Name, Action Run)[] All =>
     [
@@ -37,9 +38,6 @@ internal static class PhaseThreeChecks
         ("Diagnostic errors classify without leaking exception text", Errors)
     ];
 
-    private static void Assert(bool condition) { if (!condition) throw new InvalidOperationException("Assertion failed."); }
-    private static void Throws<T>(Action action) where T : Exception
-    { try { action(); } catch (T) { return; } throw new InvalidOperationException($"Expected {typeof(T).Name}."); }
     private static Inbound Endpoint(int port, string protocol = "http") => new("fixture", protocol, IPAddress.Loopback, port, false);
     private static ProbeOptions Options => new(new("https://127.0.0.1:1/"), new("https://127.0.0.1:1/ip"), TimeSpan.FromSeconds(2), false, false, null);
     private static DiagnosticContext Context(Inbound? endpoint = null, Func<Inbound, bool>? owned = null) => new(null, null, endpoint,
@@ -164,8 +162,11 @@ internal static class PhaseThreeChecks
     private static async Task Unowned()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
-        var rows = await new DiagnosticRunner(AppContext.BaseDirectory, Path.GetTempPath()).RunAsync(Context(Endpoint(Port(listener))), Options, DiagnosticScope.Http, null, CancellationToken.None);
+        var rows = await new DiagnosticRunner(AppContext.BaseDirectory, Path.GetTempPath()).RunAsync(Context(Endpoint(Port(listener))) with { Pid = 1234 }, Options, DiagnosticScope.Http, null, CancellationToken.None);
         Assert(rows.Single().Code == ResultCode.NotOwned && !listener.Pending());
+        // While disconnected there is nothing to test, which is not a failure.
+        rows = await new DiagnosticRunner(AppContext.BaseDirectory, Path.GetTempPath()).RunAsync(Context(Endpoint(Port(listener))), Options, DiagnosticScope.Http, null, CancellationToken.None);
+        Assert(rows.Single() is { Outcome: Outcome.Skipped, Code: ResultCode.NotApplicable } && !listener.Pending());
     }
     private static int Port(TcpListener listener) => ((IPEndPoint)listener.LocalEndpoint).Port;
     private static async Task Tcp()

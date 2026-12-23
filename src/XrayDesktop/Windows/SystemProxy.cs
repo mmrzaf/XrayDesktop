@@ -39,6 +39,7 @@ internal sealed class SystemProxy : ISystemProxy
     private const uint Flags = 1, Server = 2, Bypass = 3, Pac = 4, FlagsUi = 10;
     private const string Policy = @"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings";
     private const string Restrictions = @"SOFTWARE\Policies\Microsoft\Internet Explorer\Control Panel";
+    private const string PolicyMessage = "Your organization controls the Windows proxy settings on this PC, so the app cannot route Windows through the connection.";
     private const string Settings = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings";
 
     public ProxySettings Read()
@@ -73,13 +74,13 @@ internal sealed class SystemProxy : ISystemProxy
         {
             using var policy = hive.OpenSubKey(Policy);
             if (policy is not null && policy.GetValueNames().Any(n => n.StartsWith("Proxy", StringComparison.OrdinalIgnoreCase) || n.StartsWith("AutoConfig", StringComparison.OrdinalIgnoreCase) || n.Equals("AutoDetect", StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException("Proxy policy is present; Windows proxy changes are disabled.");
+                throw new InvalidOperationException(PolicyMessage);
             using var restrictions = hive.OpenSubKey(Restrictions);
             if (restrictions is not null && new[] { "Proxy", "AutoConfig", "Connection Settings" }.Any(n => restrictions.GetValue(n) is { } value && !Equals(value, 0)))
-                throw new InvalidOperationException("Internet Options are restricted by policy.");
+                throw new InvalidOperationException(PolicyMessage);
             using var settings = hive.OpenSubKey(Settings);
             if (settings?.GetValue("ProxySettingsPerUser") is { } scope && !Equals(scope, 1))
-                throw new InvalidOperationException("Per-user proxy scope cannot be confirmed.");
+                throw new InvalidOperationException("This PC is set to share one proxy between all users (ProxySettingsPerUser), so the app cannot change it only for you. Ask the person who manages this PC.");
         }
     }
 

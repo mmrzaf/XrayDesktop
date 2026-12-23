@@ -1,6 +1,5 @@
+using System.ComponentModel;
 using System.Diagnostics;
-using System.Net;
-using System.Net.NetworkInformation;
 using XrayDesktop.Config;
 using XrayDesktop.Core;
 using XrayDesktop.Diagnostics;
@@ -14,29 +13,34 @@ internal enum CoreState { Missing, Checking, Stopped, Validating, Starting, Runn
 // All commands are called serially by the UI command gate; poll never overlaps a command.
 internal sealed class SessionController(string baseDirectory, string dataDirectory)
 {
+    private static readonly TimeSpan ListenerTimeout = TimeSpan.FromSeconds(10);
     private readonly XrayProcess core = new(baseDirectory);
     private OwnedProcess? child;
     private RunSnapshot? snapshot;
+    private long outputStart;
     internal LogBuffer Log { get; } = new();
-    internal IReadOnlyList<string> LastValidationOutput { get; private set; } = [];
     internal CoreState State { get; private set; } = CoreState.Stopped;
     internal CoreCheck? Version { get; private set; }
     internal int? Pid => child?.Id;
     internal bool HasChild => child is not null;
     internal bool ChildExited => child?.HasExited == true;
-    internal string Readiness { get; private set; } = "Not running";
     internal DateTimeOffset? Started { get; private set; }
     internal int? LastExitCode { get; private set; }
     internal Inbound? ActiveEndpoint { get; private set; }
-    internal bool CanProbeHttp => HasChild && !ChildExited && ActiveEndpoint is { Protocol: "http" } endpoint && (!endpoint.Authenticated || endpoint.Manual);
+
+    // What this run of Xray said before it ended, ready to follow a sentence.
+    // Complete only after the process was released, which drains its output.
+    internal string CoreReason => Quote(Log.ReadAfter(outputStart, "stdout", "stderr").Lines);
+    private static string Quote(IEnumerable<string> output) => CoreOutput.Cause(output) is { } cause ? $" Xray says: {cause}" : "";
 
     internal void VerifyHttpOwner()
     {
-        if (!CanProbeHttp || child is null || ActiveEndpoint is not { } endpoint || !TcpListeners.IsOwned(endpoint, child.Id) || child.HasExited)
-            throw new InvalidOperationException("A live, owned HTTP loopback listener is required; check the selected endpoint.");
+        if (child is null || child.HasExited || ActiveEndpoint is not { Protocol: "http", Authenticated: false } endpoint ||
+            !TcpListeners.IsOwned(endpoint, child.Id) || child.HasExited)
+            throw new InvalidOperationException("Xray's local port is no longer open. Try connecting again.");
     }
 
-    internal DiagnosticContext CaptureDiagnostics(Profile? profile, Inbound? selected, Func<ProxyStatus> readProxy)
+    internal DiagnosticContext CaptureDiagnostics(Profile? profile, Func<ProxyStatus> readProxy)
     {
         var active = snapshot;
         byte[]? bytes = null;
@@ -50,14 +54,14 @@ internal sealed class SessionController(string baseDirectory, string dataDirecto
         { readFailed = true; bytes = null; Log.Add("diagnostics", "Configuration unavailable; other diagnostics may still run."); }
         var endpoints = bytes is null ? Array.Empty<Inbound>() : ConfigInspector.Inspect(bytes).Endpoints;
         var owned = child;
-        return new(bytes, active?.WorkingDirectory ?? profile?.WorkingDirectory, owned is null ? selected : ActiveEndpoint,
+        return new(bytes, active?.WorkingDirectory ?? profile?.ExistingWorkingDirectory(core.Folder), ActiveEndpoint,
             endpoints, owned?.Id, endpoint => owned is not null && !owned.HasExited && TcpListeners.IsOwned(endpoint, owned.Id) && !owned.HasExited,
             () => owned is not null && !owned.HasExited, readProxy, active, LastExitCode, readFailed, Started, line => Log.Add("diagnostic-validation", line));
     }
 
     internal async Task CheckAsync(CancellationToken token)
     {
-        if (HasChild) throw new InvalidOperationException("Stop Xray before checking the executable.");
+        if (HasChild) throw new InvalidOperationException("Disconnect before checking xray.exe.");
         State = CoreState.Checking; Version = null;
         try
         {
@@ -73,7 +77,7 @@ internal sealed class SessionController(string baseDirectory, string dataDirecto
 
     internal async Task<CommandResult> ValidateAsync(byte[] bytes, string workingDirectory, CancellationToken token)
     {
-        if (HasChild) throw new InvalidOperationException("Stop Xray before validating another configuration.");
+        if (HasChild) throw new InvalidOperationException("Disconnect before checking another configuration.");
         State = CoreState.Validating;
         try
         {
@@ -85,65 +89,69 @@ internal sealed class SessionController(string baseDirectory, string dataDirecto
         catch { State = CoreState.Faulted; throw; }
     }
 
+    // The sentence for a configuration Xray refused.
+    internal static string Rejection(string subject, CommandResult result) => $"{subject} is not a valid Xray configuration.{Quote(result.Output)}";
+
     private async Task<CommandResult> ValidateSnapshotAsync(RunSnapshot candidate, CancellationToken token)
     {
         var result = await core.ValidateAsync(candidate, token).ConfigureAwait(false);
-        LastValidationOutput = result.Output;
         foreach (var line in result.Output) Log.Add("validation", line);
         Log.Add("app", $"Validation exit {result.ExitCode}, {result.Elapsed.TotalMilliseconds:0} ms.");
         return result;
     }
 
-    internal async Task StartAsync(byte[] bytes, string workingDirectory, Inbound? selected, CancellationToken token)
+    // Returns once Xray itself holds the given listener.
+    internal async Task StartAsync(byte[] bytes, string workingDirectory, Inbound endpoint, CancellationToken token)
     {
-        if (HasChild) throw new InvalidOperationException("An owned Xray instance is already running.");
-        LastExitCode = null; State = CoreState.Validating; Readiness = "Not running";
+        if (HasChild) throw new InvalidOperationException("Xray is already running.");
+        LastExitCode = null; State = CoreState.Validating;
         try
         {
             snapshot = new RunSnapshot(dataDirectory, bytes, workingDirectory);
-            if (snapshot.Inspection.HasTun) throw new InvalidOperationException("TUN configurations are outside Phase 1 scope.");
             var result = await ValidateSnapshotAsync(snapshot, token).ConfigureAwait(false);
-            if (result.ExitCode != 0) throw new InvalidOperationException("Xray rejected the configuration; inspect local logs.");
-            var endpoints = snapshot.Inspection.Endpoints;
-            if (selected is { Manual: false } && !endpoints.Contains(selected)) throw new InvalidOperationException("Selected endpoint no longer matches the saved configuration.");
-            var listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
-            foreach (var endpoint in endpoints)
-            {
-                if (listeners.Any(l => l.Port == endpoint.Port && (l.Address.Equals(endpoint.Address) || l.Address.Equals(IPAddress.Any) || l.Address.Equals(IPAddress.IPv6Any))))
-                    Log.Add("app", $"Warning: port {endpoint.Port} may already be in use; Xray will decide whether binding succeeds.");
-            }
+            if (result.ExitCode != 0) throw new InvalidDataException(Rejection("This profile", result));
             token.ThrowIfCancellationRequested();
             State = CoreState.Starting;
+            outputStart = Log.ReadAfter(0).Id;
             child = core.Start(snapshot, Log);
             Started = DateTimeOffset.Now;
-            var deadline = Stopwatch.StartNew();
-            var verified = false;
-            do
-            {
-                await Task.Delay(200, token).ConfigureAwait(false);
-                if (child.HasExited) { LastExitCode = child.ExitCode; throw new InvalidOperationException($"Xray exited during startup (code {LastExitCode})."); }
-                if (selected is null) break;
-                try { verified = TcpListeners.IsOwned(selected, child.Id); }
-                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidDataException or InvalidOperationException)
-                { Log.Add("app", $"Listener ownership check unavailable: {ex.Message}"); break; }
-            } while (!verified && deadline.Elapsed < TimeSpan.FromSeconds(5));
-            Readiness = selected is null ? "Not checked (local-only)" : verified ? "Selected TCP listener owned by Xray" : "Selected listener ownership not verified";
-            ActiveEndpoint = selected;
+            await WaitForListenerAsync(child, endpoint, token).ConfigureAwait(false);
+            ActiveEndpoint = endpoint;
             State = CoreState.Running;
-            Log.Add("app", $"Xray process {child.Id} running. {Readiness}. Connectivity not tested.");
+            Log.Add("app", $"Xray process {child.Id} listens on {endpoint.HostPort}. The connection is not tested yet.");
         }
         catch
         {
             try { await ReleaseAsync().ConfigureAwait(false); }
-            finally { State = CoreState.Faulted; Readiness = "Not running / check logs"; }
+            finally { State = CoreState.Faulted; }
             throw;
+        }
+    }
+
+    private async Task WaitForListenerAsync(OwnedProcess started, Inbound endpoint, CancellationToken token)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            await Task.Delay(200, token).ConfigureAwait(false);
+            if (started.HasExited)
+            {
+                LastExitCode = started.ExitCode;
+                await ReleaseAsync().ConfigureAwait(false);
+                throw new InvalidOperationException($"Xray stopped right after starting (code {LastExitCode}).{CoreReason}");
+            }
+            try { if (TcpListeners.IsOwned(endpoint, started.Id)) return; }
+            // The table can change while it is read; the next round reads it again.
+            catch (Exception ex) when (ex is Win32Exception or InvalidDataException or InvalidOperationException) { }
+            if (elapsed.Elapsed >= ListenerTimeout)
+                throw new TimeoutException($"Xray started but did not open its local port {endpoint.Port} within {ListenerTimeout.TotalSeconds:0} seconds. Try connecting again.");
         }
     }
 
     internal async Task StopAsync()
     {
         State = CoreState.Stopping;
-        try { await ReleaseAsync().ConfigureAwait(false); State = CoreState.Stopped; Readiness = "Not running"; Log.Add("app", "Owned core stopped."); }
+        try { await ReleaseAsync().ConfigureAwait(false); State = CoreState.Stopped; Log.Add("app", "Xray stopped."); }
         catch { State = CoreState.Faulted; throw; }
     }
 
@@ -153,21 +161,17 @@ internal sealed class SessionController(string baseDirectory, string dataDirecto
         LastExitCode = child.ExitCode;
         Log.Add("app", $"Xray exited unexpectedly (code {LastExitCode}).");
         try { await ReleaseAsync().ConfigureAwait(false); }
-        finally { State = CoreState.Faulted; Readiness = "Not running"; }
+        finally { State = CoreState.Faulted; }
     }
 
     private async Task ReleaseAsync()
     {
-        ActiveEndpoint = null;
-        if (child is not null)
-        {
-            var owned = child;
-            // If cleanup fails, retain the snapshot rather than deleting a potentially active config.
-            try { await owned.DisposeAsync().ConfigureAwait(false); }
-            catch { child = null; Started = null; snapshot = null; throw; }
-            child = null;
-        }
-        Started = null;
-        if (snapshot is not null) { var candidate = snapshot; snapshot = null; candidate.Dispose(); }
+        ActiveEndpoint = null; Started = null;
+        var owned = child; var used = snapshot;
+        child = null; snapshot = null;
+        // If the process cannot be ended cleanly, its snapshot stays until the next
+        // start of the app rather than disappearing under a running core.
+        if (owned is not null) await owned.DisposeAsync().ConfigureAwait(false);
+        used?.Dispose();
     }
 }

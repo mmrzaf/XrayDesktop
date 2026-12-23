@@ -6,6 +6,7 @@ namespace XrayDesktop;
 internal enum StartupMode
 {
     Desktop,
+    Background,
     Version,
     SelfTest,
     Help,
@@ -17,7 +18,8 @@ internal static class Bootstrap
 {
     internal const string ProductName = "Xray Desktop";
     internal const string TargetCoreVersion = "26.11.9";
-    internal const string Usage = "Usage: XrayDesktop.exe [--version | --self-test | --help]";
+    internal const string BackgroundArgument = "--background";
+    internal const string Usage = "Usage: XrayDesktop.exe [--background | --version | --self-test | --help]";
 
     internal static string Version { get; } = typeof(Bootstrap).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
@@ -28,6 +30,7 @@ internal static class Bootstrap
         0 => StartupMode.Desktop,
         1 => args[0] switch
         {
+            BackgroundArgument => StartupMode.Background,
             "--version" => StartupMode.Version,
             "--self-test" => StartupMode.SelfTest,
             "--help" => StartupMode.Help,

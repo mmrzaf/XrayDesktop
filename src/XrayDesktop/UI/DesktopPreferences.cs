@@ -36,7 +36,7 @@ internal sealed record WindowPlacement(int X, int Y, int Width, int Height, bool
     }
 }
 
-internal sealed record DesktopPreferences(int Version, bool MinimizeToTray, bool RememberWindow, bool AutoScrollLogs, WindowPlacement? Placement)
+internal sealed record DesktopPreferences(int Version, bool MinimizeToTray, bool RememberWindow, bool AutoScrollLogs, WindowPlacement? Placement, bool ConnectOnOpen = false)
 {
     internal static DesktopPreferences Defaults { get; } = new(1, false, true, true, null);
     internal void Validate()
@@ -57,6 +57,10 @@ internal sealed class DesktopPreferenceStore(string directory)
         catch (DirectoryNotFoundException) { return DesktopPreferences.Defaults; }
         var value = JsonSerializer.Deserialize<DesktopPreferences>(bytes) ?? throw new InvalidDataException("Invalid desktop preferences.");
         value.Validate(); return value;
+    }
+    internal void SetAsideUnreadable()
+    {
+        if (File.Exists(FilePath)) AtomicFile.SetAside(FilePath);
     }
     internal void Save(DesktopPreferences value)
     {

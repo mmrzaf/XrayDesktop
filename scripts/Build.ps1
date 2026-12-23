@@ -38,7 +38,7 @@ try {
     if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
         throw "Tag '$($env:GITHUB_REF_NAME)' must match the application version v$version."
     }
-    $output = Join-Path $root 'artifacts/phase5'
+    $output = Join-Path $root 'artifacts'
     if (Test-Path -LiteralPath $output) {
         Remove-Item -LiteralPath $output -Recurse -Force
     }

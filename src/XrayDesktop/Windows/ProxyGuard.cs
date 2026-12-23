@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 
 namespace XrayDesktop.Windows;
 
@@ -8,19 +9,17 @@ namespace XrayDesktop.Windows;
 // about and never overrides settings changed by someone else.
 internal static class ProxyGuard
 {
-    internal static bool Launch(Guid? journalId)
+    // The caller ends the returned process once the proxy is restored. Null when
+    // the guard could not start.
+    internal static Process? Launch(Guid journalId)
     {
-        if (journalId is not { } id || Environment.ProcessPath is not { } executable) return false;
-        try
-        {
-            var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
-            info.ArgumentList.Add("--guard");
-            info.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            info.ArgumentList.Add(id.ToString("N"));
-            Process.Start(info)?.Dispose();
-            return true;
-        }
-        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException) { return false; }
+        if (Environment.ProcessPath is not { } executable) return null;
+        var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+        info.ArgumentList.Add("--guard");
+        info.ArgumentList.Add(Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
+        info.ArgumentList.Add(journalId.ToString("N"));
+        try { return Process.Start(info); }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException) { return null; }
     }
 
     internal static int Run(int parentId, Guid journalId)

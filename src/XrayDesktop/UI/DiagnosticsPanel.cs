@@ -17,7 +17,7 @@ internal sealed class DiagnosticsPanel : UserControl
     private readonly ComboBox scope = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
     private readonly Button selected = new() { Text = "Run selected", AutoSize = true };
     private readonly Button all = new() { Text = "Run all", AutoSize = true };
-    private readonly Button savePreferences = new() { Text = "Save destinations locally", AutoSize = true };
+    private readonly Button savePreferences = new() { Text = "Save addresses", AutoSize = true };
     private readonly Button report = new() { Text = "Preview / export report", AutoSize = true, Enabled = false };
     private readonly Label summary = new() { AutoSize = true, Text = "No diagnostics run yet. Run Local first when something is not working." };
     private readonly TableLayoutPanel options = new() { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1 };
@@ -27,7 +27,6 @@ internal sealed class DiagnosticsPanel : UserControl
     internal event Action<DiagnosticScope>? RunRequested;
     internal event Action? SavePreferencesRequested;
     internal event Action? ReportRequested;
-    internal Uri HttpsDestination => ProbeOptions.ParseHttps(https.Text);
 
     internal DiagnosticsPanel()
     {
@@ -46,7 +45,7 @@ internal sealed class DiagnosticsPanel : UserControl
         AddRow("Remote", remote, host, port);
         AddRow("Consent", direct);
         AddRow("Run", scope, selected, all, report, savePreferences);
-        var help = new Label { AutoSize = true, MaximumSize = new Size(800, 0), Text = "Troubleshooting: run Local first. It checks the bundled Xray version, configuration inspection, native validation, local listener and Windows proxy without sending traffic. Remote tests are opt-in; direct tests reveal your source IP. Results stay local, and exported reports omit addresses and raw text." };
+        var help = new Label { AutoSize = true, MaximumSize = new Size(800, 0), Text = "The HTTPS address, once saved, is also the one every connection is tested with. Troubleshooting: run Local first. It checks the bundled Xray version, configuration inspection, native validation, local listener and Windows proxy without sending traffic. Remote tests are opt-in; direct tests reveal your source IP. Results stay local, and exported reports omit addresses and raw text." };
         options.Controls.Add(help);
         list.Columns.Add("Probe", 190); list.Columns.Add("Path", 75); list.Columns.Add("Result", 80); list.Columns.Add("ms", 65); list.Columns.Add("Detail (local only)", 650);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
@@ -82,7 +81,7 @@ internal sealed class DiagnosticsPanel : UserControl
             ? null : RemoteTarget.Parse(host.Text, (int)port.Value);
         var useHttps = (group is DiagnosticScope.All or DiagnosticScope.Http or DiagnosticScope.Socks5) || (group == DiagnosticScope.Direct && direct.Checked);
         var useIp = publicIp.Checked && (group is DiagnosticScope.All or DiagnosticScope.PublicIp);
-        return new(useHttps ? HttpsDestination : new Uri(ProbePreferences.Defaults.Https),
+        return new(useHttps ? ProbeOptions.ParseHttps(https.Text) : new Uri(ProbePreferences.Defaults.Https),
             useIp ? ProbeOptions.ParseHttps(ip.Text) : new Uri(ProbePreferences.Defaults.IpService),
             TimeSpan.FromSeconds((double)timeout.Value), direct.Checked, publicIp.Checked, target);
     }
@@ -108,7 +107,7 @@ internal sealed class DiagnosticsPanel : UserControl
     internal void BeginRun()
     {
         running = true; results.Clear(); list.Items.Clear(); report.Enabled = false;
-        summary.Text = "Diagnostics running — use Cancel operation above to stop.";
+        summary.Text = "Diagnostics running. Use Cancel above to stop.";
     }
 
     internal void AddResult(DiagnosticResult row)
